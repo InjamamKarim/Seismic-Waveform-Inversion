@@ -1,0 +1,61 @@
+seed: 42
+device: "auto"
+
+physics:
+  nx: 32
+  nz: 32
+  dx: 10.0
+  dz: 10.0
+  nt: 128
+  dt: 0.0015
+  n_receivers: 16
+  receiver_depth: 2
+  source_x: 16
+  source_z: 2
+  peak_freq: 25.0
+  sponge_width: 4
+  sponge_damp: 0.04
+  c_min: 1500.0
+  c_max: 3500.0
+
+kle:
+  d_f: 64
+  length_scale: 60.0
+  variance: 1.0
+  nu: 1.5
+  mean_velocity: 2400.0
+
+model:
+  d_z: 8
+  init_channels: 4
+  init_height: 4
+  init_width: 4
+  num_levels: 2
+  blocks_per_level: 4
+  hidden_channels: 32
+  cond_dim: 64
+  fno_modes: 12
+  fno_width: 32
+  wavefield_downsample_t: 4
+
+training:
+  n_surrogate_samples: 256
+  n_unlabeled_obs: 256
+  n_test_samples: 32
+  batch_size: 32
+  surrogate_epochs: 25
+  surrogate_lr: 1.0e-3
+  inn_epochs: 20
+  inn_lr: 5.0e-4
+  weight_decay: 1.0e-5
+  lambda_data: 10.0
+  lambda_indep: 5.0
+  lambda_pde: 0.5
+  lambda_prior: 1.0
+  lambda_cycle: 1.0
+  grad_clip: 1.0
+
+inference:
+  n_posterior_samples: 64
+  refinement_steps: 10
+  refinement_lr: 5.0e-2
