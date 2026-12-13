@@ -1,5 +1,6 @@
-"""Amortized posterior sampling, uncertainty quantification, and post-hoc refinement."""
+"""Inference: SNIS, Reverse-KL adaptation, and classical Adjoint-State FWI baseline."""
 
-from seismic_pi_inn.inference.posterior import PosteriorSampler, evaluate_posterior
+from seismic_pi_inn.inference.baselines import classical_adjoint_fwi
+from seismic_pi_inn.inference.posterior import reverse_kl_adapt, snis_reweight
 
-__all__ = ["PosteriorSampler", "evaluate_posterior"]
+__all__ = ["classical_adjoint_fwi", "reverse_kl_adapt", "snis_reweight"]

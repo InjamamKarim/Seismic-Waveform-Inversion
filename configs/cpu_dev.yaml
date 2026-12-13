@@ -1,0 +1,64 @@
+# Fast CPU/MPS development & verification config for Dual-Track Benchmark
+seed: 42
+device: "cpu"
+
+physics:
+  nx: 32
+  nz: 32
+  dx: 10.0
+  dz: 10.0
+  nt: 160
+  dt: 0.0012
+  n_shots: 4
+  n_receivers: 16
+  source_z: 1
+  receiver_z: 1
+  peak_freq: 15.0
+  sponge_width: 4
+  sponge_damp: 0.05
+  free_surface_top: true
+  fd_order: 4
+  c_min: 1500.0
+  c_max: 3500.0
+  noise_std_min: 0.01
+  noise_std_max: 0.05
+  checkpoint_chunk: 20
+
+model:
+  cond_dim: 64
+  use_rtm: true
+  rtm_bg_top: 1800.0
+  rtm_bg_bottom: 3000.0
+  cinn_num_levels: 2
+  cinn_blocks_per_level: 3
+  cinn_hidden_channels: 32
+  cinn_num_bins: 8
+  cfm_base_channels: 32
+  cfm_time_dim: 64
+  cfm_ode_steps: 20
+
+training:
+  n_train: 160
+  n_val: 24
+  n_test: 12
+  n_ood: 4
+  batch_size: 16
+  cinn_epochs: 20
+  cinn_lr: 1.0e-3
+  cfm_epochs: 25
+  cfm_lr: 1.0e-3
+  weight_decay: 1.0e-4
+  grad_clip: 2.0
+
+inference:
+  n_posterior_samples: 24
+  snis_enabled: true
+  rkl_steps: 6
+  rkl_lr: 2.0e-2
+  rkl_tv_weight: 1.0e-3
+  cfm_guidance_scale: 0.4
+  cfm_guidance_steps: 10
+  cfm_misfit_type: "w2"
+  fwi_steps: 20
+  fwi_lr: 40.0
+  fwi_tv_weight: 1.0e-3

@@ -1,139 +1,163 @@
-"""Amortized Bayesian posterior sampling and post-hoc PDE/surrogate refinement."""
+"""Track 1 exact-physics Bayesian inference: SNIS importance weighting (with ESS) & Reverse-KL adaptation."""
 
 from typing import Dict
 import torch
-import torch.nn.functional as F
+import torch.nn as nn
 
-from seismic_pi_inn.basis.kle import KLEBasis
-from seismic_pi_inn.config import InferenceConfig
-from seismic_pi_inn.models.conditioning import ConditioningNetwork, WaveformEncoder
-from seismic_pi_inn.models.iunet import ConditionalIUNet
-from seismic_pi_inn.models.surrogate import FNOForwardSurrogate
-
-
-class PosteriorSampler:
-    """Generates amortized posterior velocity ensembles {f^(i)} given observed waveforms p_new."""
-
-    def __init__(
-        self,
-        iunet: ConditionalIUNet,
-        cond_net: ConditioningNetwork,
-        wave_encoder: WaveformEncoder,
-        kle: KLEBasis,
-        fno_surrogate: FNOForwardSurrogate,
-        p_scale: float,
-        inf_cfg: InferenceConfig,
-    ) -> None:
-        self.iunet = iunet
-        self.cond_net = cond_net
-        self.wave_encoder = wave_encoder
-        self.kle = kle
-        self.fno_surrogate = fno_surrogate
-        self.p_scale = p_scale
-        self.cfg = inf_cfg
-
-    def sample(
-        self,
-        p_new: torch.Tensor,
-        n_samples: int = None,
-        refine: bool = False,
-    ) -> Dict[str, torch.Tensor]:
-        """Draw N posterior velocity field samples for each waveform in p_new [B, N_r, N_t]."""
-        if n_samples is None:
-            n_samples = self.cfg.n_posterior_samples
-
-        self.iunet.eval()
-        self.cond_net.eval()
-        self.wave_encoder.eval()
-        self.fno_surrogate.eval()
-
-        b = p_new.shape[0]
-        device = p_new.device
-        p_norm = p_new / self.p_scale
-
-        with torch.no_grad():
-            cond = self.cond_net(p_norm)  # [B, cond_dim]
-            lu = self.wave_encoder(p_norm)  # [B, d_u]
-
-            cond_rep = cond.unsqueeze(1).expand(b, n_samples, -1).reshape(b * n_samples, -1)
-            lu_rep = lu.unsqueeze(1).expand(b, n_samples, -1).reshape(b * n_samples, -1)
-            z = torch.randn(b * n_samples, self.iunet.d_z, device=device)
-
-            kappa, _ = self.iunet.inverse(lu_rep, z, cond_rep)
-
-        if refine and self.cfg.refinement_steps > 0:
-            kappa = self._refine_latent(kappa, p_norm, b, n_samples)
-
-        with torch.no_grad():
-            vel = self.kle.decode(kappa, clamp=True)  # [B*N, nz, nx]
-            nz, nx = vel.shape[-2], vel.shape[-1]
-            vel_samples = vel.view(b, n_samples, nz, nx)
-            kappa_samples = kappa.view(b, n_samples, -1)
-
-            mean = vel_samples.mean(dim=1)
-            std = vel_samples.std(dim=1, unbiased=False)
-
-            # Parameter correlation across posterior samples [B, d_f, d_f]
-            k_centered = kappa_samples - kappa_samples.mean(dim=1, keepdim=True)
-            cov = torch.einsum("bni,bnj->bij", k_centered, k_centered) / max(1, n_samples - 1)
-            k_std = torch.sqrt(torch.diagonal(cov, dim1=-2, dim2=-1).clamp(min=1e-8))
-            corr = cov / (k_std.unsqueeze(-1) * k_std.unsqueeze(-2) + 1e-8)
-
-        return {
-            "samples": vel_samples,
-            "mean": mean,
-            "std": std,
-            "kappa_samples": kappa_samples,
-            "param_corr": corr,
-        }
-
-    def _refine_latent(
-        self,
-        kappa_init: torch.Tensor,
-        p_norm: torch.Tensor,
-        batch_size: int,
-        n_samples: int,
-    ) -> torch.Tensor:
-        """Optional post-hoc gradient refinement on latent kappa using the differentiable surrogate."""
-        kappa = kappa_init.clone().detach().requires_grad_(True)
-        p_target = p_norm.unsqueeze(1).expand(batch_size, n_samples, -1, -1).reshape(
-            batch_size * n_samples, p_norm.shape[1], p_norm.shape[2]
-        )
-        opt = torch.optim.Adam([kappa], lr=self.cfg.refinement_lr)
-
-        for _ in range(self.cfg.refinement_steps):
-            opt.zero_grad()
-            f_pred = self.kle.decode(kappa, clamp=True)
-            p_pred = self.fno_surrogate(f_pred)
-            loss = F.mse_loss(p_pred, p_target) + 0.005 * torch.mean(kappa ** 2)
-            loss.backward()
-            opt.step()
-
-        return kappa.detach()
+from seismic_pi_inn.losses.physics_losses import (
+    gaussian_log_likelihood,
+    total_variation_prior,
+)
+from seismic_pi_inn.models.spatial_cinn import SpatialConditionalINN
 
 
-def evaluate_posterior(
-    posterior: Dict[str, torch.Tensor],
-    f_true: torch.Tensor,
-) -> Dict[str, float]:
-    """Compute accuracy and uncertainty calibration metrics against ground-truth velocity f_true."""
-    mean = posterior["mean"]
-    std = posterior["std"]
-    err = mean - f_true
+@torch.no_grad()
+def snis_reweight(
+    samples: torch.Tensor,
+    log_q: torch.Tensor,
+    p_obs: torch.Tensor,
+    noise_std: torch.Tensor,
+    wave_solver,
+    tv_weight: float = 1e-3,
+    batch_chunk: int = 16,
+) -> Dict[str, torch.Tensor]:
+    """Self-Normalized Importance Sampling (SNIS) using exact FDTD likelihood and flow log_q.
 
-    rmse = float(torch.sqrt(torch.mean(err ** 2)).item())
-    mae = float(torch.mean(torch.abs(err)).item())
-    rel_l2 = float((torch.norm(err.flatten(1), dim=1) / (torch.norm(f_true.flatten(1), dim=1) + 1e-8)).mean().item())
-    mean_std = float(std.mean().item())
+    Computes asymptotically exact posterior weights:
+        log w_i = log pi_FDTD(p_obs | f_i) + log pi_TV(f_i) - log q_theta(f_i | p_obs)
+    and self-diagnosing Effective Sample Size:
+        ESS = 1 / sum_i (w_i^2)  in [1, N].
 
-    # 95% credible interval coverage
-    within_95 = (torch.abs(err) <= 1.96 * std.clamp(min=1e-6)).float()
-    coverage_95 = float(within_95.mean().item())
+    Args:
+        samples: [B, N, nz, nx] velocity samples drawn from SpatialConditionalINN.
+        log_q: [B, N] exact proposal log-densities from SpatialConditionalINN.
+        p_obs: [B, n_shots, n_receivers, nt] observed noisy seismograms.
+        noise_std: [B] observation noise standard deviations (in physical waveform units).
+        wave_solver: Exact AcousticWave2D solver.
+
+    Returns:
+        Dict with weighted mean, std, normalized weights [B, N], and ESS [B].
+    """
+    b, n, nz, nx = samples.shape
+    flat_vel = samples.reshape(b * n, nz, nx)
+    p_target = p_obs.unsqueeze(1).expand(b, n, -1, -1, -1).reshape(
+        b * n, p_obs.shape[1], p_obs.shape[2], p_obs.shape[3]
+    )
+    sig_rep = noise_std.reshape(b, 1).expand(b, n).reshape(b * n)
+
+    log_lik_chunks = []
+    for i in range(0, b * n, batch_chunk):
+        v_c = flat_vel[i : i + batch_chunk]
+        p_sim = wave_solver(v_c, use_checkpoint=False)
+        ll = gaussian_log_likelihood(p_target[i : i + batch_chunk], p_sim, sig_rep[i : i + batch_chunk])
+        log_lik_chunks.append(ll)
+
+    log_lik = torch.cat(log_lik_chunks, dim=0).view(b, n)
+    log_prior = -tv_weight * total_variation_prior(flat_vel).view(b, n)
+
+    # Tempered/stabilized importance weights to prevent numerical overflow
+    log_w = log_lik + log_prior - log_q
+    log_w = log_w - log_w.max(dim=1, keepdim=True).values
+    w = torch.softmax(log_w, dim=1)  # [B, N]
+
+    ess = 1.0 / (w.pow(2).sum(dim=1).clamp(min=1e-12))  # [B]
+    w_view = w.view(b, n, 1, 1)
+    mean = (w_view * samples).sum(dim=1)
+    var = (w_view * (samples - mean.unsqueeze(1)).pow(2)).sum(dim=1)
+    std = torch.sqrt(var.clamp(min=1e-8))
 
     return {
-        "rmse_mps": rmse,
-        "mae_mps": mae,
-        "rel_l2": rel_l2,
-        "mean_posterior_std_mps": mean_std,
-        "coverage_95": coverage_95,
+        "samples": samples,
+        "weights": w,
+        "ess": ess,
+        "mean": mean,
+        "std": std,
+    }
+
+
+def reverse_kl_adapt(
+    cinn: SpatialConditionalINN,
+    p_obs: torch.Tensor,
+    rtm: torch.Tensor,
+    noise_std: torch.Tensor,
+    wave_solver,
+    n_samples: int = 16,
+    n_steps: int = 6,
+    lr: float = 2e-2,
+    tv_weight: float = 1e-3,
+) -> Dict[str, torch.Tensor]:
+    """Test-Time Reverse-KL Variational Adaptation on unlabeled / OOD observations.
+
+    Learns a per-observation variational affine reparameterization z' = mu + exp(log_s) * z
+    in the flow's latent space by minimizing the exact Reverse-KL divergence:
+        KL(q_phi || pi) = E_z [ -log pi_FDTD(p_obs | f(z')) - log pi_TV(f(z'))
+                                - log|det df/dz'| - sum(log_s) ]
+    Crucially, the exact Jacobian log-determinant + sum(log_s) entropy term prevents posterior
+    collapse while exact checkpointed FDTD gradients adapt the posterior to OOD geology!
+    """
+    cinn.eval()
+    for p in cinn.parameters():
+        p.requires_grad_(False)
+
+    b = p_obs.shape[0]
+    device = p_obs.device
+
+    with torch.no_grad():
+        g_cond, s_cond = cinn.encode_condition(p_obs, rtm, noise_std)
+
+    # Lightweight variational parameters in latent space z in R^{nz*nx}
+    mu = nn.Parameter(torch.zeros(b, cinn.dim, device=device))
+    log_s = nn.Parameter(torch.zeros(b, cinn.dim, device=device))
+    opt = torch.optim.Adam([mu, log_s], lr=lr)
+
+    n_mc = min(4, n_samples)
+    g_mc = g_cond.unsqueeze(1).expand(b, n_mc, -1).reshape(b * n_mc, -1)
+    s_mc = s_cond.unsqueeze(1).expand(b, n_mc, -1, -1, -1).reshape(
+        b * n_mc, s_cond.shape[1], s_cond.shape[2], s_cond.shape[3]
+    )
+    p_mc = p_obs.unsqueeze(1).expand(b, n_mc, -1, -1, -1).reshape(
+        b * n_mc, p_obs.shape[1], p_obs.shape[2], p_obs.shape[3]
+    )
+    sig_mc = noise_std.reshape(b, 1).expand(b, n_mc).reshape(b * n_mc)
+
+    for _ in range(n_steps):
+        opt.zero_grad()
+        eps = torch.randn(b, n_mc, cinn.dim, device=device)
+        scale = torch.exp(log_s.clamp(-2.0, 1.5)).unsqueeze(1)
+        z_prime = (mu.unsqueeze(1) + scale * eps).reshape(b * n_mc, cinn.dim)
+
+        vel, log_det_inv = cinn.inverse_from_cond(z_prime, g_mc, s_mc)
+        p_sim = wave_solver(vel, use_checkpoint=True)
+
+        log_lik = gaussian_log_likelihood(p_mc, p_sim, sig_mc)
+        log_prior = -tv_weight * total_variation_prior(vel)
+        # Exact variational entropy: H(q_phi) = const + sum(log_s) + E[log|det df/dz'|]
+        entropy = log_det_inv + log_s.clamp(-2.0, 1.5).sum(dim=1, keepdim=True).expand(b, n_mc).reshape(b * n_mc)
+
+        # Normalize by dimension so LR is well-conditioned
+        rkl_loss = -(log_lik + log_prior + entropy).mean() / cinn.dim
+        rkl_loss.backward()
+        nn.utils.clip_grad_norm_([mu, log_s], 2.0)
+        opt.step()
+
+    # Draw final adapted posterior ensemble
+    with torch.no_grad():
+        g_rep = g_cond.unsqueeze(1).expand(b, n_samples, -1).reshape(b * n_samples, -1)
+        s_rep = s_cond.unsqueeze(1).expand(b, n_samples, -1, -1, -1).reshape(
+            b * n_samples, s_cond.shape[1], s_cond.shape[2], s_cond.shape[3]
+        )
+        eps = torch.randn(b, n_samples, cinn.dim, device=device)
+        z_final = (mu.unsqueeze(1) + torch.exp(log_s.clamp(-2.0, 1.5)).unsqueeze(1) * eps).reshape(
+            b * n_samples, cinn.dim
+        )
+        vel, _ = cinn.inverse_from_cond(z_final, g_rep, s_rep)
+        samples = vel.view(b, n_samples, cinn.nz, cinn.nx)
+
+    for p in cinn.parameters():
+        p.requires_grad_(True)
+
+    return {
+        "samples": samples,
+        "mean": samples.mean(dim=1),
+        "std": samples.std(dim=1, unbiased=False),
     }

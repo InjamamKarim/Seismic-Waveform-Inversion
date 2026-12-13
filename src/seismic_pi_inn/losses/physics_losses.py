@@ -1,63 +1,68 @@
-"""Physics-informed loss functions for label-free PI-cINN training."""
+"""Physics-informed waveform misfits (Gaussian L2, 1D Wasserstein-2 OT) and geological priors."""
 
-from typing import Tuple
 import torch
 import torch.nn.functional as F
 
 
-def data_consistency_loss(p_obs: torch.Tensor, p_pred: torch.Tensor) -> torch.Tensor:
-    """Normalized L2 data misfit ||p_obs - p_pred||_2^2."""
+def l2_waveform_misfit(p_obs: torch.Tensor, p_pred: torch.Tensor) -> torch.Tensor:
+    """Mean-squared waveform misfit ||p_obs - p_pred||_2^2."""
     return F.mse_loss(p_pred, p_obs)
 
 
-def _multiscale_rbf_kernel(x: torch.Tensor, y: torch.Tensor, sigmas: Tuple[float, ...] = (0.2, 0.5, 1.0, 2.0, 5.0)) -> torch.Tensor:
-    """Compute multi-scale RBF kernel matrix K(x, y)."""
-    # x: [N, D], y: [M, D]
-    dist_sq = torch.cdist(x, y, p=2) ** 2
-    k = torch.zeros_like(dist_sq)
-    for sigma in sigmas:
-        k = k + torch.exp(-dist_sq / (2.0 * sigma * sigma + 1e-8))
-    return k / len(sigmas)
-
-
-def compute_mmd(x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
-    """Unbiased-style empirical Maximum Mean Discrepancy (MMD^2) between samples x and y."""
-    k_xx = _multiscale_rbf_kernel(x, x)
-    k_yy = _multiscale_rbf_kernel(y, y)
-    k_xy = _multiscale_rbf_kernel(x, y)
-    mmd = k_xx.mean() + k_yy.mean() - 2.0 * k_xy.mean()
-    return torch.clamp(mmd, min=0.0)
-
-
-def mmd_independence_loss(lambda_u: torch.Tensor, z: torch.Tensor) -> torch.Tensor:
-    """Enforce statistical independence between lambda_u and z via MMD((lambda_u, z), lambda_u x z)."""
-    b = lambda_u.shape[0]
-    if b < 2:
-        return torch.zeros((), device=lambda_u.device, dtype=lambda_u.dtype)
-
-    # Standardize lambda_u per batch so kernel bandwidths match z ~ N(0, I)
-    lu_std = (lambda_u - lambda_u.mean(dim=0, keepdim=True)) / (lambda_u.std(dim=0, keepdim=True) + 1e-6)
-    perm = torch.randperm(b, device=z.device)
-    joint = torch.cat([lu_std, z], dim=1)
-    marginal_prod = torch.cat([lu_std, z[perm]], dim=1)
-    return compute_mmd(joint, marginal_prod)
-
-
-def gaussian_prior_mmd_loss(z: torch.Tensor) -> torch.Tensor:
-    """Enforce z ~ N(0, I) via MMD against standard normal draws plus moment matching."""
-    z_ref = torch.randn_like(z)
-    mmd = compute_mmd(z, z_ref)
-    mean_pen = (z.mean(dim=0) ** 2).mean()
-    var_pen = ((z.var(dim=0, unbiased=False) - 1.0) ** 2).mean()
-    return mmd + 0.1 * (mean_pen + var_pen)
-
-
-def pde_residual_loss(
-    wave_solver,
-    u_hat: torch.Tensor,
-    velocity: torch.Tensor,
-    wavefield_stride: int = 4,
+def gaussian_log_likelihood(
+    p_obs: torch.Tensor, p_pred: torch.Tensor, noise_std: torch.Tensor
 ) -> torch.Tensor:
-    """Compute mean-squared interior 2D wave-equation PDE residual ||R(u; f)||_2^2."""
-    res = wave_solver.pde_residual(u_hat, velocity, wavefield_stride=wavefield_stride)
-    return torch.mean(res ** 2)
+    """Exact Gaussian log-likelihood per sample: -0.5 * ||p_obs - p_pred||_2^2 / sigma^2.
+
+    Args:
+        p_obs, p_pred: [B, ...] waveform tensors.
+        noise_std: [B] or scalar noise standard deviation.
+
+    Returns:
+        log_lik: [B] log-likelihood values (up to additive normalizing constant).
+    """
+    b = p_obs.shape[0]
+    diff_sq = (p_pred - p_obs).reshape(b, -1).pow(2).sum(dim=1)
+    if noise_std.dim() == 0:
+        var = noise_std.pow(2).clamp(min=1e-10)
+    else:
+        var = noise_std.reshape(b).pow(2).clamp(min=1e-10)
+    return -0.5 * diff_sq / var
+
+
+def wasserstein1d_waveform_misfit(
+    p_obs: torch.Tensor, p_pred: torch.Tensor, beta: float = 5.0, eps: float = 1e-6
+) -> torch.Tensor:
+    """Differentiable 1D Optimal Transport (W_2^2) misfit along time axis per seismic trace.
+
+    Converts oscillatory seismic traces into strictly positive probability densities via a
+    smooth softplus transform (Yang et al., Geophysics 2018), then computes the exact 1D
+    squared Wasserstein-2 distance via CDF matching. Convex in travel-time shift, mitigating
+    FWI cycle skipping.
+
+    Args:
+        p_obs, p_pred: [..., nt] seismic gathers.
+    """
+    nt = p_obs.shape[-1]
+    # Normalize traces by shared amplitude scale so softplus operates in a well-conditioned regime
+    scale = p_obs.abs().amax(dim=-1, keepdim=True).clamp(min=1e-6)
+    f = F.softplus(beta * (p_pred / scale)) + eps
+    g = F.softplus(beta * (p_obs / scale)) + eps
+
+    # Normalize to probability mass functions along time
+    f = f / f.sum(dim=-1, keepdim=True)
+    g = g / g.sum(dim=-1, keepdim=True)
+
+    # Exact 1D W_2^2 ~ (1/nt) * sum_t (CDF_f(t) - CDF_g(t))^2 (Cramer / W_1-W_2 surrogate)
+    cdf_f = torch.cumsum(f, dim=-1)
+    cdf_g = torch.cumsum(g, dim=-1)
+    return torch.mean((cdf_f - cdf_g) ** 2) * nt
+
+
+def total_variation_prior(velocity: torch.Tensor, eps: float = 1e-4) -> torch.Tensor:
+    """Isotropic Total Variation (TV) penalty on 2D velocity fields [B, nz, nx] or [B, 1, nz, nx]."""
+    if velocity.dim() == 4:
+        velocity = velocity.squeeze(1)
+    dz = velocity[:, 1:, :-1] - velocity[:, :-1, :-1]
+    dx = velocity[:, :-1, 1:] - velocity[:, :-1, :-1]
+    return torch.sqrt(dz ** 2 + dx ** 2 + eps).mean(dim=(1, 2))

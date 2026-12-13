@@ -1,0 +1,65 @@
+# Full NeurIPS GPU-scale config (64x64 / OpenFWI-ready, 8 shots, 4th-order FD)
+seed: 42
+device: "auto"
+
+physics:
+  nx: 64
+  nz: 64
+  dx: 10.0
+  dz: 10.0
+  nt: 320
+  dt: 0.0010
+  n_shots: 8
+  n_receivers: 32
+  source_z: 1
+  receiver_z: 1
+  peak_freq: 15.0
+  sponge_width: 8
+  sponge_damp: 0.04
+  free_surface_top: true
+  fd_order: 4
+  c_min: 1500.0
+  c_max: 4500.0
+  noise_std_min: 0.01
+  noise_std_max: 0.08
+  checkpoint_chunk: 40
+
+model:
+  cond_dim: 128
+  use_rtm: true
+  rtm_bg_top: 1800.0
+  rtm_bg_bottom: 3600.0
+  cinn_num_levels: 3
+  cinn_blocks_per_level: 6
+  cinn_hidden_channels: 64
+  cinn_num_bins: 8
+  cfm_base_channels: 64
+  cfm_time_dim: 128
+  cfm_ode_steps: 40
+
+training:
+  n_train: 4000
+  n_val: 400
+  n_test: 200
+  n_ood: 20
+  batch_size: 32
+  cinn_epochs: 120
+  cinn_lr: 5.0e-4
+  cfm_epochs: 150
+  cfm_lr: 5.0e-4
+  weight_decay: 1.0e-4
+  grad_clip: 2.0
+  data_dir: ""  # Set to OpenFWI directory containing velocity .npy files
+
+inference:
+  n_posterior_samples: 64
+  snis_enabled: true
+  rkl_steps: 30
+  rkl_lr: 1.5e-2
+  rkl_tv_weight: 5.0e-4
+  cfm_guidance_scale: 0.6
+  cfm_guidance_steps: 25
+  cfm_misfit_type: "w2"
+  fwi_steps: 100
+  fwi_lr: 30.0
+  fwi_tv_weight: 5.0e-4

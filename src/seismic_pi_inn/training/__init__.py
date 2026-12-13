@@ -1,5 +1,5 @@
-"""Two-stage label-free training pipeline for PI-cINN."""
+"""Training orchestrator for dual-track NeurIPS seismic inversion."""
 
-from seismic_pi_inn.training.trainer import PIINNTrainer
+from seismic_pi_inn.training.trainer import DualTrackTrainer
 
-__all__ = ["PIINNTrainer"]
+__all__ = ["DualTrackTrainer"]

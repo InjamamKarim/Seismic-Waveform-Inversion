@@ -1,15 +1,15 @@
-"""Physics-informed and independence loss functions."""
+"""Physics-informed waveform misfits and priors."""
 
 from seismic_pi_inn.losses.physics_losses import (
-    data_consistency_loss,
-    gaussian_prior_mmd_loss,
-    mmd_independence_loss,
-    pde_residual_loss,
+    gaussian_log_likelihood,
+    l2_waveform_misfit,
+    total_variation_prior,
+    wasserstein1d_waveform_misfit,
 )
 
 __all__ = [
-    "data_consistency_loss",
-    "gaussian_prior_mmd_loss",
-    "mmd_independence_loss",
-    "pde_residual_loss",
+    "gaussian_log_likelihood",
+    "l2_waveform_misfit",
+    "total_variation_prior",
+    "wasserstein1d_waveform_misfit",
 ]

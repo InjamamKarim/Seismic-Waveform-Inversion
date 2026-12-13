@@ -1,66 +1,56 @@
-"""End-to-end integration test for training, posterior sampling, and refinement."""
+"""End-to-end integration test for Track 1 (Spatial cINN + SNIS/Rev-KL), Track 2 (Adjoint-CFM), FWI & UQ."""
 
 import torch
-from seismic_pi_inn.config import ExperimentConfig, InferenceConfig, KLEConfig, ModelConfig, PhysicsConfig, TrainingConfig
-from seismic_pi_inn.inference.posterior import PosteriorSampler, evaluate_posterior
-from seismic_pi_inn.training.trainer import PIINNTrainer
+from seismic_pi_inn.config import ExperimentConfig, InferenceConfig, ModelConfig, PhysicsConfig, TrainingConfig
+from seismic_pi_inn.evaluation.uq_metrics import evaluate_posterior_suite
+from seismic_pi_inn.inference.baselines import classical_adjoint_fwi
+from seismic_pi_inn.inference.posterior import reverse_kl_adapt, snis_reweight
+from seismic_pi_inn.training.trainer import DualTrackTrainer
 
 
-def test_end_to_end_pipeline_smoke():
+def test_dual_track_end_to_end_smoke():
     cfg = ExperimentConfig(
         seed=123,
         device="cpu",
-        physics=PhysicsConfig(nx=24, nz=24, nt=48, dt=0.0015, n_receivers=8, source_x=12),
-        kle=KLEConfig(d_f=32),
+        physics=PhysicsConfig(nx=16, nz=16, nt=32, dt=0.0012, n_shots=2, n_receivers=8, sponge_width=2),
         model=ModelConfig(
-            d_z=4,
-            init_channels=2,
-            init_height=4,
-            init_width=4,
-            num_levels=2,
-            blocks_per_level=2,
-            hidden_channels=16,
             cond_dim=16,
-            fno_modes=8,
-            fno_width=16,
-            wavefield_downsample_t=4,
+            cinn_num_levels=2,
+            cinn_blocks_per_level=2,
+            cinn_hidden_channels=16,
+            cinn_num_bins=6,
+            cfm_base_channels=16,
+            cfm_time_dim=16,
+            cfm_ode_steps=4,
         ),
-        training=TrainingConfig(
-            n_surrogate_samples=8,
-            n_unlabeled_obs=8,
-            n_test_samples=4,
-            batch_size=4,
-            surrogate_epochs=2,
-            inn_epochs=2,
-        ),
-        inference=InferenceConfig(n_posterior_samples=6, refinement_steps=2),
+        training=TrainingConfig(n_train=4, n_val=2, n_test=2, n_ood=2, batch_size=2, cinn_epochs=2, cfm_epochs=2),
+        inference=InferenceConfig(n_posterior_samples=4, rkl_steps=2, cfm_guidance_steps=4, fwi_steps=2),
     )
 
-    trainer = PIINNTrainer(cfg, torch.device("cpu"))
-    v_surr, p_unlab, v_test, p_test = trainer.generate_datasets()
+    trainer = DualTrackTrainer(cfg, torch.device("cpu"))
+    splits = trainer.prepare_datasets()
 
-    surr_hist = trainer.train_surrogates(v_surr)
-    assert len(surr_hist) == 2
+    h1 = trainer.train_track1_cinn(splits["train"], splits["val"])
+    h2 = trainer.train_track2_cfm(splits["train"], splits["val"])
+    assert len(h1) == 2 and len(h2) == 2
 
-    inn_hist = trainer.train_inn(p_unlab)
-    assert len(inn_hist) == 2
+    v_te, p_te, rtm_te, sig_te = splits["test"]
+    p_norm = p_te / trainer.p_scale
+    sig_norm = sig_te / trainer.p_scale
 
-    sampler = PosteriorSampler(
-        iunet=trainer.iunet,
-        cond_net=trainer.cond_net,
-        wave_encoder=trainer.wave_encoder,
-        kle=trainer.kle,
-        fno_surrogate=trainer.fno_surrogate,
-        p_scale=trainer.p_scale,
-        inf_cfg=cfg.inference,
-    )
-    post = sampler.sample(p_test, n_samples=6, refine=True)
-    assert post["samples"].shape == (4, 6, 24, 24)
-    assert post["mean"].shape == (4, 24, 24)
-    assert post["std"].shape == (4, 24, 24)
-    assert post["param_corr"].shape == (4, 32, 32)
-    assert torch.isfinite(post["mean"]).all()
+    # Track 1: amortized + SNIS + Reverse-KL
+    s1, lq1 = trainer.cinn.sample(p_norm, rtm_te, sig_norm, n_samples=4)
+    snis = snis_reweight(s1, lq1, p_te, sig_te, trainer.wave_solver)
+    rkl = reverse_kl_adapt(trainer.cinn, p_te, rtm_te, sig_te, trainer.wave_solver, n_samples=4, n_steps=2)
+    m1 = evaluate_posterior_suite(s1, v_te, mean_override=snis["mean"], std_override=snis["std"], ess=snis["ess"])
+    assert m1["rmse_mps"] > 0 and m1["mean_ess"] >= 1.0 and rkl["mean"].shape == (2, 16, 16)
 
-    metrics = evaluate_posterior(post, v_test)
-    assert "rmse_mps" in metrics and metrics["rmse_mps"] > 0.0
-    assert 0.0 <= metrics["coverage_95"] <= 1.0
+    # Track 2: amortized + Adjoint-Guided W2 CFM
+    s2 = trainer.cfm.sample(p_norm, rtm_te, sig_norm, n_samples=4)
+    s2_g = trainer.cfm.sample_adjoint_guided(p_te, rtm_te, sig_norm, trainer.wave_solver, n_samples=4, n_steps=4)
+    m2 = evaluate_posterior_suite(s2_g, v_te)
+    assert s2.shape == (2, 4, 16, 16) and m2["crps_mps"] > 0 and 0.0 <= m2["ece"] <= 1.0
+
+    # Classical FWI baseline
+    fwi = classical_adjoint_fwi(p_te, trainer.wave_solver, cfg.physics.c_min, cfg.physics.c_max, n_steps=2)
+    assert fwi.shape == (2, 16, 16) and torch.isfinite(fwi).all()

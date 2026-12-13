@@ -1,21 +1,26 @@
-"""Neural network architectures for PI-cINN seismic waveform inversion."""
+"""Models: shared physics-aligned conditioning, Track 1 Spatial cINN, Track 2 Adjoint-Guided CFM."""
 
+from seismic_pi_inn.models.conditioning import PhysicsAlignedConditioner
 from seismic_pi_inn.models.coupling import (
+    ActNorm2d,
+    BoundedLogitBijection,
     ConditionalAffineCoupling2d,
     HaarDownsample2d,
     Invertible1x1Conv2d,
+    RationalQuadraticSplineCoupling2d,
 )
-from seismic_pi_inn.models.iunet import ConditionalIUNet
-from seismic_pi_inn.models.conditioning import ConditioningNetwork, WaveformEncoder
-from seismic_pi_inn.models.surrogate import FNOForwardSurrogate, WavefieldSurrogate
+from seismic_pi_inn.models.flow_matching import ConditionalFlowMatcher, ConditionalVelocityUNet
+from seismic_pi_inn.models.spatial_cinn import SpatialConditionalINN
 
 __all__ = [
+    "ActNorm2d",
+    "BoundedLogitBijection",
     "ConditionalAffineCoupling2d",
+    "ConditionalFlowMatcher",
+    "ConditionalVelocityUNet",
     "HaarDownsample2d",
     "Invertible1x1Conv2d",
-    "ConditionalIUNet",
-    "ConditioningNetwork",
-    "WaveformEncoder",
-    "FNOForwardSurrogate",
-    "WavefieldSurrogate",
+    "PhysicsAlignedConditioner",
+    "RationalQuadraticSplineCoupling2d",
+    "SpatialConditionalINN",
 ]
